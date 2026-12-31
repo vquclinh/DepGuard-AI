@@ -199,6 +199,9 @@ class ProjectChecker:
     def _run_command(self, check: CheckCommand) -> CheckCommandResult:
         start = time.time()
         env = os.environ.copy()
+        for name in ("ANTHROPIC_API_KEY", "GITHUB_TOKEN", "GEMINI_API_KEY",
+                     "OPENROUTER_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY"):
+            env.pop(name, None)
         env.update({
             "CI": "true",
             "NO_COLOR": "1",

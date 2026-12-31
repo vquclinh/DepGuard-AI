@@ -1001,7 +1001,7 @@ def test_patch_rejects_over_truncated_large_target_replacement(tmp_path: Path):
         "    @validator('age', always=True)",
         "    def check_age(cls, v):",
         "        if v < 18:",
-        "            raise ValueError(\"Tuổi phải từ 18 trở lên\")",
+        "            raise ValueError(\"You must be at least 18 years old.\")",
         "        return v",
         "",
     ])

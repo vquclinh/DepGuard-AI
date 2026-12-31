@@ -351,7 +351,7 @@ class ASTScanner:
         if not parser:
             return None
         try:
-            tree = parser.parse(content)
+            tree = parser.parse(content.encode("utf-8"))
             if getattr(tree.root_node, "has_error", False):
                 return f"tree-sitter parse error in {file_path}"
         except Exception as exc:
@@ -398,7 +398,7 @@ class ASTScanner:
         ignored: list[tuple[int, int]] = []
         encoded = content.encode("utf-8")
         try:
-            tree = parser.parse(content)
+            tree = parser.parse(content.encode("utf-8"))
         except Exception:
             return []
 

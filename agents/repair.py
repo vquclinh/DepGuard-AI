@@ -147,7 +147,7 @@ class RepairAgent:
 
         def add(file_path: str) -> None:
             absolute = self._absolute(file_path)
-            if absolute.exists() and absolute.is_file():
+            if absolute.is_relative_to(self.project_root) and absolute.is_file():
                 value = str(absolute)
                 if value not in candidates:
                     candidates.append(value)

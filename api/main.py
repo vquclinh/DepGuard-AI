@@ -1,4 +1,6 @@
 import os
+from api import sample
+from api.changes import merge as _apply_delta, write_changes, restore, WRITE_LOCK
 import sys
 import logging
 import subprocess
@@ -43,15 +45,23 @@ app = FastAPI(title="DepGuard AI API", version="1.0.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-@app.on_event("startup")
-async def startup_event():
-    logger.info("DepGuard AI API running on http://localhost:8000")
+from fastapi.responses import JSONResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
+
+@app.middleware("http")
+async def local_ui(request: Request, call_next):
+    origin = request.headers.get("origin")
+    if origin and origin not in {f"http://{host}:{port}" for host in ("localhost","127.0.0.1") for port in (5173,8000,4173)}:
+        return JSONResponse({"detail":"Local clients only"}, status_code=403)
+    return await call_next(request)
 
 # --------------------------------- Request Forming ----------------------------------
 class ScanRequest(BaseModel):
@@ -81,6 +91,8 @@ class FileContentRequest(BaseModel):
     file_path: str
 
 class ApplyPreviewRequest(BaseModel):
+    strict: bool = False
+    run_checks: bool = True
     session_id: str
     decisions: dict
 
@@ -125,6 +137,8 @@ def _read_text_if_exists(path: Path) -> str:
         return ""
 
 def _is_explorer_file(path: Path) -> bool:
+    if path.is_symlink() or path.name.startswith(".env"):
+        return False
     if path.suffix.lower() in FILE_EXPLORER_BINARY_EXTENSIONS:
         return False
     try:
@@ -178,12 +192,17 @@ def _relative_path(folder_path: Path, file_path: str) -> str:
 
 def _dependency_preview_content(dep_file_path: str, package: str, from_v: str, to_v: str) -> tuple[str, str]:
     original = _read_text_if_exists(Path(dep_file_path))
-    patched = re.sub(
-        rf'({re.escape(package)}[^\d\n]*){re.escape(from_v)}',
-        rf'\g<1>{to_v}',
-        original,
-        flags=re.IGNORECASE
-    )
+    if Path(dep_file_path).name == "requirements.txt":
+        pattern = rf"^(\s*{re.escape(package)}[ \t]*(?:==|>=|<=|~=|>|<)[ \t]*){re.escape(from_v)}(?=[ \t]*(?:$|[;#])|,)"
+        return original, re.sub(pattern, lambda m: m[1] + to_v, original, flags=re.I | re.M)
+    if Path(dep_file_path).name == "package.json":
+        # Preserve npm's range operator when the scanner includes it in current_version.
+        operator = from_v[:1] if from_v.startswith(("^", "~")) else ""
+        pattern = rf'("{re.escape(package)}"\s*:\s*"){re.escape(from_v)}(?=")'
+        return original, re.sub(pattern, lambda m: m[1] + operator + to_v, original)
+    # Match the dependency itself, not a similarly named package or a version prefix.
+    pattern = rf'(?<![\w.\-/])({re.escape(package)}(?![\w.\-/])[^\d\n]*){re.escape(from_v)}(?![\w.\-])'
+    patched = re.sub(pattern, lambda m: m[1] + to_v, original, flags=re.IGNORECASE)
     return original, patched
 
 def _migration_review_breaking_changes(package: str, from_v: str, to_v: str, api_usages: list[str], limit: int = 80) -> list[dict]:
@@ -386,42 +405,6 @@ def _preview_response(session: dict) -> dict:
         "files": files,
     }
 
-def _apply_delta(original: str, patched: str, current: str) -> str:
-    """Apply the delta (original→patched) onto current on-disk content.
-
-    Preserves edits already in *current* (from previously-applied sessions) while
-    also applying this session's changes.  Works line-by-line; non-conflicting
-    changes from both sides are kept.  Falls back gracefully for the edge case
-    where line counts have drifted due to another session inserting/removing lines.
-    """
-    if original == current:
-        return patched
-    if original == patched:
-        return current
-
-    orig_lines  = original.splitlines(keepends=True)
-    patch_lines = patched.splitlines(keepends=True)
-    curr_lines  = current.splitlines(keepends=True)
-
-    matcher = difflib.SequenceMatcher(None, orig_lines, patch_lines)
-    result: list[str] = []
-    curr_idx = 0
-
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        chunk_len = i2 - i1
-        if tag == "equal":
-            # Unchanged in this session — keep whatever is currently on disk
-            result.extend(curr_lines[curr_idx : curr_idx + chunk_len])
-            curr_idx += chunk_len
-        elif tag in {"replace", "delete"}:
-            curr_idx += chunk_len          # skip these lines from current
-            if tag == "replace":
-                result.extend(patch_lines[j1:j2])
-        elif tag == "insert":
-            result.extend(patch_lines[j1:j2])
-
-    result.extend(curr_lines[curr_idx:])
-    return "".join(result)
 
 
 def _apply_partial_hunks(original: str, patched: str, accepted_hunk_ids: set[str]) -> str:
@@ -463,25 +446,7 @@ def _session_set(session: dict, key: str) -> set[str]:
     session[key] = values
     return values
 
-def _ensure_preview_checkpoint(session: dict, folder_path: Path) -> str:
-    if session.get("checkpoint_id"):
-        return session["checkpoint_id"]
 
-    package_name = session.get("package_info", {}).get("name", "unknown")
-    checkpoint_id = f"depguard_checkpoint_{uuid.uuid4().hex[:8]}"
-    try:
-        subprocess.run(["git", "add", "."], capture_output=True, check=False, cwd=str(folder_path))
-        res = subprocess.run(
-            ["git", "commit", "-m", f"depguard: checkpoint before patching {package_name} {checkpoint_id}"],
-            capture_output=True,
-            check=False,
-            cwd=str(folder_path),
-        )
-        if res.returncode == 0:
-            session["checkpoint_id"] = checkpoint_id
-    except Exception:
-        pass
-    return session.get("checkpoint_id", "")
 
 def _selection_hunk_sets(original: str, patched: str, file_decision: dict) -> tuple[set[str], set[str], set[str]]:
     hunks, _additions, _deletions = _build_hunks(original, patched)
@@ -501,27 +466,30 @@ def _selection_hunk_sets(original: str, patched: str, file_decision: dict) -> tu
     } & all_hunk_ids
     return all_hunk_ids, decided_hunk_ids, accepted_hunk_ids
 
-def _write_preview_file(
-    session: dict,
-    folder_path: Path,
-    relative_path: str,
-    original: str,
-    final_content: str,
-) -> str:
-    _ensure_preview_checkpoint(session, folder_path)
-    target = _safe_project_path(folder_path, relative_path)
-    if target.exists():
-        current_on_disk = _read_text_if_exists(target)
-        if current_on_disk != original:
-            final_content = _apply_delta(original, final_content, current_on_disk)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(final_content, encoding="utf-8")
-    return _read_text_if_exists(target)
+
 
 # ------------------------------ Health Check Endpoint ---------------------------------
 @app.get("/health")
 async def health_check():
     return {"status": "ok", "version": "1.0.0"}
+
+@app.post("/sample")
+def open_sample():
+    return sample.create()
+
+
+@app.post("/sample/report")
+def sample_status(req: ScanRequest):
+    return sample.report(req.folder_path)
+
+
+@app.post("/sample/preview")
+def sample_preview(req: UpdateRequest):
+    _cleanup_preview_sessions()
+    session = sample.preview(req.folder_path, req.package_info.name)
+    PREVIEW_SESSIONS[session["session_id"]] = session
+    return _preview_response(session)
+
 
 # ------------------------------ Check Providers Active --------------------------------
 @app.get("/providers")
@@ -588,7 +556,7 @@ def get_impact_graph(req: ImpactGraphRequest):
 # ------------------------------ IDE File Explorer --------------------------------------
 @app.get("/files")
 def list_project_files(folder_path: str):
-    folder_path_obj = Path(folder_path)
+    folder_path_obj = Path(folder_path).resolve()
     if not folder_path_obj.exists() or not folder_path_obj.is_dir():
         raise HTTPException(status_code=400, detail="Folder path does not exist or is not a directory")
 
@@ -620,7 +588,7 @@ def get_file_content(req: FileContentRequest):
         raise HTTPException(status_code=400, detail="Folder path does not exist or is not a directory")
 
     path = _safe_project_path(folder_path, req.file_path)
-    if not path.exists() or not path.is_file():
+    if not path.is_file() or not _is_explorer_file(path):
         raise HTTPException(status_code=404, detail="File not found")
 
     try:
@@ -635,6 +603,26 @@ def get_file_content(req: FileContentRequest):
         raise HTTPException(status_code=500, detail=f"Failed to read file: {e}")
 
 # ------------------------------ Preview and Review --------------------------------------
+@app.post("/preview-manifest")
+def preview_manifest(req: UpdateRequest):
+    """Propose just the manifest change without contacting a model or fetching docs."""
+    _cleanup_preview_sessions()
+    root = Path(req.folder_path).resolve()
+    pkg = req.package_info
+    path = _safe_project_path(root, pkg.file_path)
+    if not path.is_file() or path.name not in ScannerAgent(str(root)).supported_files:
+        raise HTTPException(400, "Select a supported dependency manifest.")
+    original, updated = _dependency_preview_content(str(path), pkg.name, pkg.current_version, pkg.latest_version)
+    if original == updated:
+        raise HTTPException(409, "No matching version in this manifest. Rescan or edit the constraint manually.")
+    key = path.relative_to(root).as_posix()
+    session_id = uuid.uuid4().hex
+    session = dict(session_id=session_id, folder_path=str(root), package_info=pkg.model_dump(),
+                   files_original={key: original}, files_patched={key: updated}, created_at=time.time())
+    PREVIEW_SESSIONS[session_id] = session
+    return _preview_response(session)
+
+
 @app.post("/preview")
 def preview_update(req: UpdateRequest):
     _cleanup_preview_sessions()
@@ -643,7 +631,8 @@ def preview_update(req: UpdateRequest):
         raise HTTPException(status_code=400, detail="Folder path does not exist or is not a directory")
 
     try:
-        pkg_info_dict = req.package_info.dict()
+        _safe_project_path(folder_path, req.package_info.file_path)
+        pkg_info_dict = req.package_info.model_dump()
         pkg = req.package_info
         package = pkg.name
         from_v = pkg.current_version
@@ -715,7 +704,8 @@ async def preview_update_stream(req: UpdateRequest):
                 yield _sse({"event": "error", "message": "Folder path does not exist or is not a directory"})
                 return
 
-            pkg_info_dict = req.package_info.dict()
+            _safe_project_path(folder_path, req.package_info.file_path)
+            pkg_info_dict = req.package_info.model_dump()
             pkg = req.package_info
             package = pkg.name
             from_v = pkg.current_version
@@ -850,7 +840,7 @@ async def preview_update_stream(req: UpdateRequest):
                                         "deletions": dels})
             else:
                 yield _sse({"event": "info", "phase": "patch",
-                            "message": "No code changes needed — only updating the version pin."})
+                            "message": "No source edits proposed. Check compatibility before applying."})
 
             # ── Store session and emit final result ────────────────────────
             session_id = f"preview_{uuid.uuid4().hex[:10]}"
@@ -881,216 +871,115 @@ async def preview_update_stream(req: UpdateRequest):
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
+def _session(session_id):
+    _cleanup_preview_sessions()
+    session = PREVIEW_SESSIONS.get(session_id)
+    if not session:
+        raise HTTPException(404, "Preview expired. Generate a new preview.")
+    return session
+
+
+def _plan(session, decisions, incremental=False):
+    edits, remaining, rejected = {}, {}, []
+    for rel, original in session["files_original"].items():
+        patched = session["files_patched"].get(rel, original)
+        choice = decisions.get(rel, {})
+        ids, decided, accepted = _selection_hunk_sets(original, patched, choice)
+        if not ids:
+            continue
+        if accepted:
+            chosen = patched if accepted == ids else _apply_partial_hunks(original, patched, accepted)
+            edits[rel] = (original, chosen)
+        elif decided or not incremental:
+            rejected.append(rel)
+        if incremental and ids - decided:
+            # Both versions below are in original coordinates. Do not replay
+            # accepted inserts on top of the copy already written to disk.
+            base = edits.get(rel, (original, original))[1]
+            target = _apply_partial_hunks(original, patched, accepted | (ids - decided))
+            remaining[rel] = (base, target)
+    return edits, remaining, rejected
+
+
+def _record(session, edits, rejected):
+    accepted = _session_set(session, "files_accepted")
+    accepted.update(edits)
+    declined = _session_set(session, "files_rejected")
+    declined.update(rejected)
+    declined.difference_update(accepted)
+    manifest = Path(session["package_info"].get("file_path", "")).resolve()
+    updated = any((Path(session["folder_path"]) / rel).resolve() == manifest for rel in accepted)
+    return {"status": "success", "files_accepted": sorted(accepted),
+            "files_rejected": sorted(declined), "checkpoint_id": session.get("checkpoint_id", ""),
+            "dependency_file_updated": manifest.name if updated else ""}
+
+
+@app.post("/check-selection")
+def check_selection(req: ApplyPreviewRequest):
+    with WRITE_LOCK:
+        session = _session(req.session_id)
+        edits, _, _ = _plan(session, req.decisions)
+        if not edits:
+            raise HTTPException(400, "Select a change to check.")
+        root = Path(session["folder_path"])
+        changes = {}
+        for rel, (base, target) in edits.items():
+            current = _safe_project_path(root, rel).read_text(encoding="utf-8")
+            if current != base:
+                raise HTTPException(409, f"{rel} changed. Request a fresh preview.")
+            changes[rel] = target
+        session.pop("checked_edits", None)
+        attempt = session["attempt"] = uuid.uuid4().hex
+        temp = _copy_project_to_temp(root, changes)
+    try:
+        report = ProjectChecker(str(temp)).run()
+        with WRITE_LOCK:
+            if session.get("attempt") == attempt and report["status"] in ("passed", "skipped"):
+                session["checked_edits"] = edits
+        return report
+    finally:
+        shutil.rmtree(temp.parent, ignore_errors=True)
+
+
 @app.post("/apply")
 def apply_preview(req: ApplyPreviewRequest):
-    _cleanup_preview_sessions()
-    session = PREVIEW_SESSIONS.get(req.session_id)
-    if not session:
-        raise HTTPException(status_code=404, detail="Preview session not found or expired")
-
-    folder_path = Path(session["folder_path"])
-    files_accepted = []
-    files_rejected = []
-    dependency_file_updated = ""
-
-    try:
-        # Create a git checkpoint before touching any files so users can undo
-        package_name = session.get("package_info", {}).get("name", "unknown")
-        checkpoint_id = f"depguard_checkpoint_{uuid.uuid4().hex[:8]}"
-        checkpoint_made = False
-        try:
-            subprocess.run(["git", "add", "."], capture_output=True, check=False, cwd=str(folder_path))
-            res = subprocess.run(
-                ["git", "commit", "-m",
-                 f"depguard: checkpoint before patching {package_name} {checkpoint_id}"],
-                capture_output=True, check=False, cwd=str(folder_path)
-            )
-            checkpoint_made = res.returncode == 0
-        except Exception:
-            pass
-
-        for relative_path, original in session["files_original"].items():
-            patched = session["files_patched"].get(relative_path, original)
-            file_decision = req.decisions.get(relative_path, {})
-            decision = file_decision.get("file_decision", "reject")
-
-            if decision == "accept":
-                final_content = patched
-                files_accepted.append(relative_path)
-            elif decision == "partial":
-                accepted_hunks = {
-                    hunk_id for hunk_id, hunk_decision in file_decision.get("hunks", {}).items()
-                    if hunk_decision == "accept"
-                }
-                if not accepted_hunks:
-                    files_rejected.append(relative_path)
-                    continue
-                final_content = _apply_partial_hunks(original, patched, accepted_hunks)
-                files_accepted.append(relative_path)
-            else:
-                files_rejected.append(relative_path)
-                continue
-
-            target = _safe_project_path(folder_path, relative_path)
-            # If another session already wrote this file, apply as a delta so we
-            # don't overwrite changes from previously-applied sessions.
-            if target.exists():
-                current_on_disk = _read_text_if_exists(target)
-                if current_on_disk != original:
-                    final_content = _apply_delta(original, final_content, current_on_disk)
-            target.write_text(final_content, encoding="utf-8")
-            package_info = session["package_info"]
-            try:
-                dep_relative = _relative_path(folder_path, package_info.get("file_path", ""))
-                if relative_path == dep_relative:
-                    dependency_file_updated = Path(relative_path).name
-            except Exception:
-                pass
-
+    with WRITE_LOCK:
+        session = _session(req.session_id)
+        edits, _, rejected = _plan(session, req.decisions)
+        root = Path(session["folder_path"])
+        if req.strict:
+            if not edits or session.get("checked_edits") != edits:
+                raise HTTPException(409, "Run checks on this selection before applying.")
+            for rel, (base, _) in edits.items():
+                if _safe_project_path(root, rel).read_text(encoding="utf-8") != base:
+                    raise HTTPException(409, f"{rel} changed. Request a fresh preview.")
+        write_changes(session, edits)
         PREVIEW_SESSIONS.pop(req.session_id, None)
-        verification = ProjectChecker(str(folder_path)).run()
-        repair = {
-            "status": "skipped",
-            "attempts": [],
-            "final_verification": verification,
-        }
-        if (
-            verification.get("status") == "failed"
-            and files_accepted
-            and _env_bool("DEPGUARD_AUTO_REPAIR", True)
-        ):
-            max_attempts = max(0, _env_int("DEPGUARD_REPAIR_MAX_ATTEMPTS", 1))
-            repair_agent = RepairAgent(str(folder_path))
-            attempts = []
-            for attempt_number in range(1, max_attempts + 1):
-                repair_report = repair_agent.repair_sync(verification, files_accepted)
-                verification = ProjectChecker(str(folder_path)).run()
-                attempts.append({
-                    "attempt": attempt_number,
-                    "status": repair_report.get("status", "failed"),
-                    "files_repaired": repair_report.get("files_repaired", []),
-                    "error": "; ".join(
-                        item.get("error", "")
-                        for item in repair_report.get("errors", [])
-                        if item.get("error")
-                    ) or None,
-                    "final_verification": verification,
-                })
-                if verification.get("status") != "failed":
-                    break
-                if repair_report.get("status") not in {"success", "partial"}:
-                    break
-            repair = {
-                "status": "success" if verification.get("status") == "passed" else "failed",
-                "attempts": attempts,
-                "final_verification": verification,
-            }
-        return {
-            "status": "success",
-            "files_accepted": files_accepted,
-            "files_rejected": files_rejected,
-            "dependency_file_updated": dependency_file_updated,
-            "verification": verification,
-            "repair": repair,
-            "checkpoint_id": checkpoint_id if checkpoint_made else "",
-        }
-    except Exception as e:
-        logger.error(f"Error applying preview: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to apply preview: {e}")
+        result = _record(session, edits, rejected)
+    # Never replace a reviewed change with an unseen repair after writing it.
+    verification = (ProjectChecker(str(root)).run() if edits and req.run_checks else
+                    {"status":"skipped","message":"No post-write checks requested.","commands":[]})
+    return {**result, "verification": verification,
+            "repair": {"status": "skipped", "attempts": [], "final_verification": verification}}
+
 
 @app.post("/apply-selection")
 def apply_preview_selection(req: ApplyPreviewSelectionRequest):
-    _cleanup_preview_sessions()
-    session = PREVIEW_SESSIONS.get(req.session_id)
-    if not session:
-        raise HTTPException(status_code=404, detail="Preview session not found or expired")
-
-    folder_path = Path(session["folder_path"])
-    files_accepted = _session_set(session, "files_accepted")
-    files_rejected = _session_set(session, "files_rejected")
-    dependency_file_updated = session.get("dependency_file_updated", "")
-
-    try:
-        for relative_path, file_decision in req.decisions.items():
-            if relative_path not in session.get("files_original", {}):
-                continue
-
-            original = session["files_original"][relative_path]
-            patched = session.get("files_patched", {}).get(relative_path, original)
-            if original == patched:
-                session["files_original"].pop(relative_path, None)
-                session["files_patched"].pop(relative_path, None)
-                continue
-
-            all_hunk_ids, decided_hunk_ids, accepted_hunk_ids = _selection_hunk_sets(
-                original,
-                patched,
-                file_decision,
-            )
-            if not decided_hunk_ids:
-                continue
-
-            current_after_decision = _read_text_if_exists(_safe_project_path(folder_path, relative_path))
-            if accepted_hunk_ids:
-                accepted_content = (
-                    patched
-                    if accepted_hunk_ids == all_hunk_ids
-                    else _apply_partial_hunks(original, patched, accepted_hunk_ids)
-                )
-                current_after_decision = _write_preview_file(
-                    session,
-                    folder_path,
-                    relative_path,
-                    original,
-                    accepted_content,
-                )
-                files_accepted.add(relative_path)
-                files_rejected.discard(relative_path)
-
-                package_info = session.get("package_info", {})
-                try:
-                    dep_relative = _relative_path(folder_path, package_info.get("file_path", ""))
-                    if relative_path == dep_relative:
-                        dependency_file_updated = Path(relative_path).name
-                        session["dependency_file_updated"] = dependency_file_updated
-                except Exception:
-                    pass
-
-            remaining_hunk_ids = all_hunk_ids - decided_hunk_ids
-            if remaining_hunk_ids:
-                pending_content = _apply_partial_hunks(
-                    original,
-                    patched,
-                    accepted_hunk_ids | remaining_hunk_ids,
-                )
-                if current_after_decision != original:
-                    pending_content = _apply_delta(original, pending_content, current_after_decision)
-                session["files_original"][relative_path] = current_after_decision
-                session["files_patched"][relative_path] = pending_content
-            else:
-                session["files_original"].pop(relative_path, None)
-                session["files_patched"].pop(relative_path, None)
-                if relative_path not in files_accepted:
-                    files_rejected.add(relative_path)
-
+    with WRITE_LOCK:
+        session = _session(req.session_id)
+        edits, remaining, rejected = _plan(session, req.decisions, incremental=True)
+        write_changes(session, edits)
+        session.pop("attempt", None)
+        session.pop("checked_edits", None)
+        session["files_original"] = {k: pair[0] for k, pair in remaining.items()}
+        session["files_patched"] = {k: pair[1] for k, pair in remaining.items()}
         session["created_at"] = time.time()
         preview = _preview_response(session)
-        complete = preview["summary"]["total_files_changed"] == 0
-        response = {
-            "status": "success",
-            "complete": complete,
-            "preview": None if complete else preview,
-            "files_accepted": sorted(files_accepted),
-            "files_rejected": sorted(files_rejected),
-            "dependency_file_updated": dependency_file_updated,
-            "checkpoint_id": session.get("checkpoint_id", ""),
-        }
+        complete = not preview["files"]
         if complete:
             PREVIEW_SESSIONS.pop(req.session_id, None)
-        return response
-    except Exception as e:
-        logger.error(f"Error applying preview selection: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to apply preview selection: {e}")
+        return {**_record(session, edits, rejected), "complete": complete,
+                "preview": None if complete else preview}
 
 @app.delete("/preview/{session_id}")
 def discard_preview(session_id: str):
@@ -1132,7 +1021,7 @@ async def browse_directory():
 # ------------------------------ Scan Dependencies Project -------------------------------
 @app.get("/scan-stream")
 async def scan_project_stream(folder_path: str):
-    folder_path_obj = Path(folder_path)
+    folder_path_obj = Path(folder_path).resolve()
     if not folder_path_obj.exists() or not folder_path_obj.is_dir():
         raise HTTPException(status_code=400, detail="Folder path does not exist or is not a directory")
 
@@ -1212,157 +1101,14 @@ async def scan_project_stream(folder_path: str):
     )
 
 # --------------------------------- Update Endpoint -----------------------------------
-@app.post("/update")
+@app.post("/update", deprecated=True)
 def update_package(req: UpdateRequest):
-    import time
-    start_time = time.time()
-    folder_path = Path(req.folder_path)
-    if not folder_path.exists() or not folder_path.is_dir():
-        logger.error(f"Update failed: Folder path {folder_path} does not exist")
-        raise HTTPException(status_code=400, detail="Folder path does not exist or is not a directory")
+    raise HTTPException(410, "Use /preview-stream and review changes before /apply.")
 
-    try:
-        pkg_info_dict = req.package_info.dict()
-        
-        ast_scanner = ASTScanner()
-        
-        # Step 1: Find API usages in codebase first
-        api_usages = _prefer_specific_api_usages(ast_scanner.find_api_usages(str(folder_path), pkg_info_dict.get("name", "")))
-        api_contexts = ast_scanner.find_api_usage_contexts(str(folder_path), pkg_info_dict.get("name", ""))
-        
-        # Step 2: Run targeted Scout
-        scout = ScoutAgent()
-        scout_output = scout.run_sync(pkg_info_dict, api_usages, api_contexts)
-        
-        breaking_changes = scout_output.get("breaking_changes", [])
-        
-        pkg = req.package_info
-        is_unknown = pkg.current_version == "unknown"
-        changed_file_candidates = {pkg.file_path}
-        
-        if not breaking_changes:
-            # Just update version in dep file directly
-            dep_file = pkg.file_path
-            package = pkg.name
-            from_v = pkg.current_version
-            to_v = pkg.latest_version
-            before_files = _capture_files(folder_path, [dep_file])
-            
-            # Simple version update implementation
-            try:
-                with open(dep_file, "r", encoding="utf-8") as f:
-                    content = f.read()
 
-                new_content = re.sub(
-                    rf'({re.escape(package)}[^\d\n]*){re.escape(from_v)}',
-                    rf'\g<1>{to_v}',
-                    content,
-                    flags=re.IGNORECASE
-                )
-
-                with open(dep_file, "w", encoding="utf-8") as f:
-                    f.write(new_content)
-
-                after_files = _capture_files(folder_path, [dep_file])
-                changed_files = [
-                    {"file": file_path, "before": before, "after": after_files.get(file_path, ""), "status": "modified"}
-                    for file_path, before in before_files.items()
-                    if before != after_files.get(file_path, "")
-                ]
-                
-                return {
-                    "package": package,
-                    "status": "updated_version_only",
-                    "api_usages_found": api_usages,
-                    "version_was_unknown": is_unknown,
-                    "pinned_to": to_v if is_unknown else "",
-                    "files_patched": [],
-                    "checkpoint_id": "",
-                    "llm_provider": scout_output.get("llm_provider", "none"),
-                    "fallback_used": False,
-                    "changed_files": changed_files,
-                    "latency_ms": int((time.time() - start_time) * 1000)
-                }
-            except Exception as e:
-                logger.error(f"Error updating dependency file: {e}")
-                raise HTTPException(status_code=500, detail=f"Failed to update dependency file: {e}")
-
-        # If breaking changes exist, run full ASTScanner for lines/cols
-        ast_output = ast_scanner.scan(str(folder_path), breaking_changes)
-        changed_file_candidates.update(ast_output.get("matches_by_file", {}).keys())
-        before_files = _capture_files(folder_path, list(changed_file_candidates))
-        
-        # Run patch agent
-        patch_agent = PatchAgent()
-        patch_report = patch_agent.run_sync(scout_output, ast_output, req.package_info.file_path)
-        patched_files = [item.get("file", "") for item in patch_report.get("files_patched", []) if item.get("file")]
-        changed_file_candidates.update(patched_files)
-        after_files = _capture_files(folder_path, list(changed_file_candidates))
-        changed_files = []
-        for file_path in sorted(set(before_files) | set(after_files)):
-            before = before_files.get(file_path, "")
-            after = after_files.get(file_path, "")
-            if before != after:
-                changed_files.append({
-                    "file": file_path,
-                    "before": before,
-                    "after": after,
-                    "status": "modified",
-                })
-        
-        return {
-            "package": patch_report.get("package"),
-            "status": patch_report.get("overall_status"),
-            "api_usages_found": api_usages,
-            "version_was_unknown": is_unknown,
-            "pinned_to": pkg.latest_version if is_unknown else "",
-            "files_patched": patch_report.get("files_patched", []),
-            "checkpoint_id": patch_report.get("checkpoint_id", ""),
-            "llm_provider": patch_report.get("llm_provider", "none"),
-            "fallback_used": patch_report.get("fallback_used", False),
-            "changed_files": changed_files,
-            "latency_ms": int((time.time() - start_time) * 1000)
-        }
-        
-    except Exception as e:
-        logger.error(f"Error in /update: {e}")
-        raise HTTPException(status_code=500, detail=f"Agent Error: {str(e)}")
-
-# ---------------------------------- Rollback Endpoint -----------------------------------
 @app.post("/rollback")
 def rollback(req: RollbackRequest):
-    folder_path = Path(req.folder_path)
-    if not folder_path.exists() or not folder_path.is_dir():
-        logger.error(f"Rollback failed: Folder path {folder_path} does not exist")
-        raise HTTPException(status_code=400, detail="Folder path does not exist")
-        
-    try:
-        # Find the checkpoint commit hash
-        process = subprocess.run(
-            ["git", "log", f"--grep={req.checkpoint_id}", "--format=%H", "-n", "1"],
-            cwd=str(folder_path),
-            capture_output=True,
-            text=True
-        )
-        commit_hash = process.stdout.strip()
-        
-        if not commit_hash:
-            logger.error(f"Rollback failed: Checkpoint {req.checkpoint_id} not found in git log")
-            raise HTTPException(status_code=400, detail="Checkpoint not found in git log")
-            
-        # Reset to that commit exactly (the state BEFORE patching)
-        subprocess.run(["git", "reset", "--hard", commit_hash], cwd=str(folder_path), check=True)
-        
-        return {
-            "status": "success",
-            "message": f"Successfully rolled back to checkpoint {req.checkpoint_id}"
-        }
-    except subprocess.CalledProcessError as e:
-        logger.error(f"Git command failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Git command failed: {e.stderr}")
-    except Exception as e:
-        logger.error(f"Error in /rollback: {e}")
-        raise HTTPException(status_code=500, detail=f"Agent Error: {str(e)}")
+    return restore(req.folder_path, req.checkpoint_id)
 
 # ----------------------- Batch Sandbox Check Helpers ----------------------------------
 
@@ -1390,18 +1136,19 @@ def _copy_project_to_temp(folder_path: Path, patched_files: dict[str, str]) -> P
     def _ignore(src: str, names: list[str]) -> list[str]:
         ignored = set()
         for n in names:
-            if n in {".git", "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache", ".pytest_cache", "dist", "build"}:
+            if Path(src) / n == tmp_parent or (Path(src) / n).is_symlink() or n.startswith(".env") or n in {".git", "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache", ".pytest_cache", "dist", "build"}:
                 ignored.add(n)
         return list(ignored)
 
-    shutil.copytree(str(folder_path), str(tmp_root), ignore=_ignore, symlinks=False)
-
-    # Overlay patched file contents
-    for rel_path, content in patched_files.items():
-        target = tmp_root / rel_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-
+    try:
+        shutil.copytree(str(folder_path), str(tmp_root), ignore=_ignore, symlinks=False)
+        for rel_path, content in patched_files.items():
+            target = _safe_project_path(tmp_root, rel_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+    except Exception:
+        shutil.rmtree(tmp_parent, ignore_errors=True)
+        raise
     return tmp_root
 
 
@@ -1434,8 +1181,9 @@ async def batch_sandbox_check_stream(req: BatchSandboxCheckRequest):
             file_to_sessions: dict[str, list[str]] = {}  # rel → [sid, ...] in order
             for sid in req.session_ids:
                 s = PREVIEW_SESSIONS.get(sid)
-                if not s:
-                    continue
+                if not s or Path(s["folder_path"]).resolve() != folder_path.resolve():
+                    yield _sse({"event":"error", "message":"Invalid preview. Regenerate changes."})
+                    return
                 for rel, content in s.get("files_patched", {}).items():
                     if rel not in merged_patches:
                         merged_patches[rel] = content
@@ -1468,7 +1216,11 @@ async def batch_sandbox_check_stream(req: BatchSandboxCheckRequest):
             checker = ProjectChecker(str(temp_root), timeout_seconds=120)
             check_result = await asyncio.to_thread(checker.run)
 
-            if check_result.get("status") in {"passed", "skipped"}:
+            if check_result.get("status") == "skipped":
+                yield _sse({"event":"verify_skipped", "message":"No checks ran. Review these changes manually."})
+                yield _sse({"event":"done", "message":"Review pending. Changes are unverified."})
+                return
+            if check_result.get("status") == "passed":
                 yield _sse({"event": "verify_done",
                             "message": "Sandbox checks passed — all proposed changes are clean."})
                 yield _sse({"event": "done",
@@ -1479,9 +1231,9 @@ async def batch_sandbox_check_stream(req: BatchSandboxCheckRequest):
             yield _sse({"event": "verify_fail",
                         "message": f"Checks failed ({', '.join(failed_cmds)}) — running auto-repair on sandbox…"})
 
-            if not _env_bool("DEPGUARD_AUTO_REPAIR", True):
+            if not _env_bool("DEPGUARD_AUTO_REPAIR", False) or len(single_session_files) != len(merged_patches):
                 yield _sse({"event": "done",
-                            "message": "Auto-repair disabled. Diffs shown as-is — review carefully."})
+                            "message": "Repair unavailable or overlapping files. Review the failed checks."})
                 return
 
             yield _sse({"event": "phase", "phase": "repair", "message": "Repair Agent reading errors…"})
@@ -1497,7 +1249,7 @@ async def batch_sandbox_check_stream(req: BatchSandboxCheckRequest):
                             "attempt": attempt_num})
                 repair_report = await asyncio.to_thread(repair_agent.repair_sync, check_result, temp_changed)
                 check_result = await asyncio.to_thread(checker.run)
-                if check_result.get("status") != "failed":
+                if check_result.get("status") == "passed":
                     repaired = True
                     break
                 if repair_report.get("status") not in {"success", "partial"}:
@@ -1511,7 +1263,7 @@ async def batch_sandbox_check_stream(req: BatchSandboxCheckRequest):
                 if rel_path not in single_session_files:
                     continue
                 s = PREVIEW_SESSIONS.get(sid)
-                if not s:
+                if not s or not repaired:
                     continue
                 repaired_file = temp_root / rel_path
                 if repaired_file.exists():
@@ -1523,6 +1275,7 @@ async def batch_sandbox_check_stream(req: BatchSandboxCheckRequest):
             if repaired:
                 yield _sse({"event": "repair_done",
                             "message": "Repair succeeded — diffs updated with fixes.",
+                            "previews": [_preview_response(PREVIEW_SESSIONS[sid]) for sid in req.session_ids],
                             "files_repaired": repair_report.get("files_repaired", [])})
                 yield _sse({"event": "done",
                             "message": "All changes verified and repaired. Review the diffs and apply when ready."})

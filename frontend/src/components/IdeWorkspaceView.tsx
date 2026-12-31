@@ -22,7 +22,7 @@ import {
   Search,
   X,
 } from "lucide-react";
-import { type PackageData } from "@/components/PackagesTable";
+import { type PackageData } from "@/lib/package";
 import {
   applyPreview,
   applyPreviewSelection,
@@ -564,7 +564,7 @@ export function IdeWorkspaceView({ folderPath, packages, onBack, onLog, onPackag
     setIsBatchUpdating(false);
     setRightPanelMode("progress");
 
-    const collected = batchCollectedRef.current;
+    let collected = batchCollectedRef.current;
     batchCollectedRef.current = [];
 
     if (collected.length === 0) {
@@ -586,21 +586,24 @@ export function IdeWorkspaceView({ folderPath, packages, onBack, onLog, onPackag
       const msg = event.message ?? "";
       let line: Omit<StreamLine, "id"> | null = null;
       if (event.event === "phase" && event.phase === "verify") {
-        line = { message: msg, status: "running", badge: "Sandbox", detail: "Running your project's build and test commands on all proposed changes in an isolated copy." };
+        line = { message: msg, status: "running", badge: "Checks", detail: "Running your project's build and test commands on all proposed changes in a temporary copy on this machine." };
       } else if (event.event === "phase" && event.phase === "repair") {
-        line = { message: msg, status: "running", badge: "Auto-repair", detail: "The Repair Agent is fixing errors found in the sandbox before showing you the diff." };
+        line = { message: msg, status: "running", badge: "Auto-repair", detail: "The Repair Agent is fixing errors found in the temporary copy before showing you the diff." };
+      } else if (event.event === "verify_skipped") {
+        line = { message: msg, status: "info", badge: "Unchecked" };
       } else if (event.event === "verify_done") {
-        line = { message: msg, status: "success", badge: "Sandbox ✓", detail: "All changes verified clean in the sandbox." };
+        line = { message: msg, status: "success", badge: "Checks ✓", detail: "Detected checks passed on the temporary copy." };
       } else if (event.event === "verify_fail") {
-        line = { message: msg, status: "error", badge: "Sandbox ✗", detail: "Errors detected — the Repair Agent will fix them before showing you the diff." };
+        line = { message: msg, status: "error", badge: "Checks ✗", detail: "Inspect the results before applying changes." };
       } else if (event.event === "repair_attempt") {
         line = { message: msg, status: "running", badge: `Repair #${event.attempt ?? ""}`, detail: "Sending error context and code slices to the LLM for targeted fixes." };
       } else if (event.event === "repair_done") {
+        if (event.previews) collected = event.previews;
         line = { message: msg, status: "success", badge: "Repair ✓", detail: "All errors resolved. The diffs you are about to review already include the repair fixes." };
       } else if (event.event === "repair_fail") {
         line = { message: msg, status: "error", badge: "Repair ✗", detail: "Repair could not resolve all errors — review the diffs carefully before applying." };
       } else if (event.event === "done") {
-        line = { message: msg, status: "success", badge: "Ready" };
+        line = { message: msg, status: "info", badge: "Review" };
       } else if (event.event === "error") {
         line = { message: msg, status: "error", badge: "Error" };
       } else if (msg) {
@@ -613,7 +616,7 @@ export function IdeWorkspaceView({ folderPath, packages, onBack, onLog, onPackag
       await batchSandboxCheckStream(folderPath, sessionIds, onEvent);
     } catch (error) {
       appendProgressLine({
-        message: `Sandbox check failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+        message: `Batch check failed: ${error instanceof Error ? error.message : "Unknown error"}`,
         status: "error",
         badge: "Error",
       });
@@ -975,7 +978,7 @@ export function IdeWorkspaceView({ folderPath, packages, onBack, onLog, onPackag
           className="inline-flex h-8 items-center gap-2 rounded-md border bg-background px-2.5 text-xs font-semibold transition hover:bg-muted"
         >
           <ArrowLeft className="h-4 w-4" />
-          Back to Dashboard
+          Dependencies
         </button>
         <div className="hidden min-w-0 text-right md:block">
           <p className="max-w-[520px] truncate text-xs font-medium">{folderPath}</p>
