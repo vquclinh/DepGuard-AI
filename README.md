@@ -1,244 +1,134 @@
 # DepGuard AI
 
-**The Autonomous Dependency Architect** — an AI-powered tool that scans your project for outdated or vulnerable dependencies, analyzes breaking changes across versions, generates safe migration patches using LLMs, and verifies the result automatically.
+Review a dependency upgrade and the code that calls it in one diff. Select changes, run project checks on a copy and decide what to write.
 
----
+[Watch the 47-second demo](docs/media/demo.mp4) · [Run locally](#run-locally) · [How review works](docs/review.md) · [Run the tests](#development)
 
-## Overview
+[![A Python migration fails with only the version pin selected, passes with the source change, then gets applied and undone](docs/media/walkthrough.gif)](docs/media/demo.mp4)
 
-DepGuard AI combines static code analysis, multi-provider LLM reasoning, and iterative verification to automate the entire dependency upgrade lifecycle:
+### Why review the caller too?
 
+In the sample shipping service, `parcelkit` 1.8 returns a fee as an integer. Version 2 takes keyword arguments and returns a rate object. Changing the pin alone breaks the import. The migration also has to preserve the API response that customers receive.
+
+```diff
+-from parcelkit import estimate
++from parcelkit import quote
+
+ def shipping_quote(order):
+     """Return the shipping fee in cents."""
+-    fee = estimate(order["weight"], order["zone"])
+-    return {"currency": "USD", "amount": fee}
++    rate = quote(grams=order["weight"], zone=order["zone"])
++    return {"currency": "USD", "amount": rate.cents}
 ```
-Scan → Analyze → Scout → Patch → Check → Repair
-```
 
-1. **Scan** — Discover all dependencies across every ecosystem in your project
-2. **Analyze** — Query OSV and deps.dev for CVEs, severity, and latest versions
-3. **Scout** — Use an LLM to read changelogs and identify breaking API changes
-4. **Patch** — Generate multi-file code patches via AST analysis + LLM reasoning
-5. **Check** — Run your project's own build and test commands to verify correctness
-6. **Repair** — If checks fail, a Repair Agent reads the errors and fixes the code
+The demo uses fictional release data, a local library stub and a predetermined migration. The scanner, diff, pytest runs, file writes and undo all run through the application. The recording has English captions and no audio.
 
-All of this is surfaced through a live-streaming IDE-like UI where you can inspect every diff hunk, accept or reject individual changes, and roll back if needed.
+## Run locally
 
----
+Use Python 3.12 and Node.js 24 with npm. Open two terminals at the repository root. The commands below use Bash.
 
-## Features
-
-- **Multi-ecosystem support** — `requirements.txt`, `pyproject.toml`, `package.json`, `go.mod`, `Cargo.toml`, `pom.xml`, and more
-- **30+ language AST parser** — Tree-sitter powered analysis of Python, JS/TS, Go, Rust, Java, and others
-- **Real-time streaming UI** — Live terminal-style progress log while the pipeline runs
-- **Immediate hunk-level review** — Accept or reject individual hunks or files and DepGuard updates the local code right away
-- **LLM provider fallback** — Claude → Gemini → Qwen with automatic failover
-- **Impact graph** — Visual call-graph showing which code paths are affected by each dependency
-- **Undo support** — Git checkpoint created before accepted writes; one-click rollback
-- **Verification loop** — ProjectChecker + RepairAgent retry cycle until the build is clean
-
----
-
-## Architecture
-
-![DepGuard AI Architecture](frontend/src/assets/architecture.png)
-
-### Agents
-
-| Agent | Role |
-|---|---|
-| `ScannerAgent` | Parses dependency manifests across all ecosystems |
-| `WatchdogAgent` | Queries OSV for CVEs, deps.dev for latest versions, classifies severity |
-| `ScoutAgent` | Reads changelogs and release notes via LLM to identify breaking changes |
-| `PatchAgent` | Generates code patches using AST context + LLM; streams per-file progress |
-| `ProjectChecker` | Runs the project's own build/test commands to verify patches |
-| `RepairAgent` | Reads compiler/test errors and applies targeted fixes in a retry loop |
-
-### Tools
-
-| Tool | Role |
-|---|---|
-| `llm_router.py` | Multi-provider LLM abstraction with caching and fallback |
-| `ast_scanner.py` | Tree-sitter AST scanner for API usage detection across 30+ languages |
-| `impact_graph.py` | Call-graph builder to compute the impact radius of a dependency change |
-| `lockfile_resolver.py` | Resolves transitive dependency versions from lock files |
-
----
-
-## Getting Started
-
-### Prerequisites
-
-- Python 3.11+
-- Node.js 18+
-- Git (used for checkpoint commits)
-- At least one LLM API key (Claude recommended)
-
-### 1. Clone
+**Terminal 1 · Local API**
 
 ```bash
-git clone https://github.com/vquclinh/DepGuard-AI
-cd depguard-ai
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+python -m uvicorn api.main:app --host 127.0.0.1 --port 8000
 ```
 
-### 2. Backend
-
-```bash
-python -m venv venv
-source venv/bin/activate        # Windows: venv\Scripts\activate
-pip install -r requirements.txt
-```
-
-### 3. Frontend
+**Terminal 2 · Web interface**
 
 ```bash
 cd frontend
-npm install
+npm ci
+npm run dev -- --host 127.0.0.1 --port 5173 --strictPort
 ```
 
-### 4. Environment
+On Windows, use `py -3.12 -m venv .venv` and `.venv\Scripts\Activate.ps1` in PowerShell. Open [DepGuard AI](http://127.0.0.1:5173) and choose **Try sample project**. After setup, the sample needs no network access or API keys.
 
-Create a `.env` file at the project root:
+1. Select **Updates**, choose **parcelkit** and click **Preview update**.
+2. Uncheck the change in `shipping.py`. Select **Run checks**. Pytest reports that it cannot import `estimate`.
+3. Include the source change and run the checks again. Both shipping tests should pass.
+4. Choose **Apply selected**, then **Confirm write**. The update count drops from six to five. Select **Undo changes** to restore both files.
 
-```env
-# LLM Providers (at least one required)
-ANTHROPIC_API_KEY=sk-ant-...
-GEMINI_API_KEY=...
-OPENROUTER_API_KEY=...
+## Inside the workspace
 
-# GitHub token for changelog fetching (optional but recommended)
-GITHUB_TOKEN=ghp_...
+### Find an upgrade
 
-# Provider selection
-ENABLE_CLAUDE=true
-ENABLE_GEMINI=false
-ENABLE_QWEN=false
-LLM_PROVIDER_ORDER=claude,gemini,qwen
+Search by dependency, ecosystem or manifest. The side panel identifies the file behind each row. **Unresolved** highlights unknown versions and incomplete advisory lookups. The color bar groups changes by version increment.
 
-# Optional tuning
-SCOUT_LLM_MAX_TOKENS=8000
-PATCH_TARGET_MAX_LINES=400
-DEPGUARD_AUTO_REPAIR=true
-DEPGUARD_REPAIR_MAX_ATTEMPTS=1
-```
+![The update filter lists six packages and shows parcelkit moving from 1.8.2 to 2.0.0](docs/media/inventory.png)
 
-### 5. Run
+### Check exactly what you select
+
+Choose individual diff hunks, fold individual files and expand the command output. Editing the selection clears the previous result. A failed check blocks the main review flow. If no check is available, the interface explicitly labels the write as unchecked.
+
+![Review of two files with the selected source and version changes and a passing pytest result](docs/media/review.png)
+
+<details>
+<summary>Open a local directory or start a temporary sample</summary>
+
+![Project chooser with a local directory field and a separate offline sample action](docs/media/open.png)
+
+</details>
+
+## Use a real project
+
+Start with a trusted checkout on a separate branch. Enter an absolute path **on the machine running the API**. The native folder picker needs a graphical desktop. The path field also works on a headless host.
+
+| Operation | What happens |
+| --- | --- |
+| Scan project | The scanner reads supported manifests. Live lookups send package metadata to deps.dev and OSV. |
+| Preview manifest | The local API proposes a version edit without invoking a model. Check range operators and lockfiles yourself. |
+| Preview with AI | An enabled provider can receive selected source excerpts, usage context and release information. The generated edits go to review. |
+| Run checks | Detected commands run on the host in a temporary copy. Inspect the command log to see what was tested. |
+| Apply and undo | The main review checks the selection and file contents before writing. Undo restores the last review while its snapshot is available. |
+
+**Run only trusted code.** A temporary copy protects the original files from ordinary edits. Project commands still have the permissions of the local user and can make network requests. Keep both services on loopback and use a single API worker. The editor has a separate incremental write flow. Read the [operating notes](docs/review.md) before using it.
+
+Checks use the tools and packages already available to the process. DepGuard does not provision a fresh environment with the proposed versions. Regenerate lockfiles and run your project's normal build and tests with the actual new dependencies before merging.
+
+### Optional model setup
+
+Copy [`.env.example`](.env.example) to `.env` at the repository root. Enable only the providers you intend to use, add their keys and restart the API. **Providers** reports configuration only. Usage may incur charges.
+
+| Provider | Enable | Credential |
+| --- | --- | --- |
+| Anthropic | `ENABLE_CLAUDE=true` | `ANTHROPIC_API_KEY` |
+| Google | `ENABLE_GEMINI=true` | `GEMINI_API_KEY` |
+| Qwen through OpenRouter | `ENABLE_QWEN=true` | `OPENROUTER_API_KEY` |
+
+See [model routing](tools/llm_router.py) for defaults and fallback order. Model availability depends on your account. Keep credentials out of version control.
+
+## Project structure
+
+| Directory | Responsibility |
+| --- | --- |
+| [frontend/src](frontend/src) | React workspace, package inventory, review controls and editor |
+| [api](api) | FastAPI routes, preview sessions, file writes, undo and sample projects |
+| [agents](agents) | Manifest discovery, registry lookups, release analysis, patch generation and project checks |
+| [tools](tools) | AST scanning, impact graphs, lockfile lookup and model routing |
+| [tests](tests) | Unit tests, regression cases and integration scenarios |
+| [scripts](scripts) | Browser smoke tests and reproducible demo capture |
+| [docs](docs) | Review lifecycle, operating limits and walkthrough media |
+
+## Development
+
+The React and TypeScript client talks to FastAPI through Vite's `/api` proxy. The backend streams scan and preview progress using server-sent events. See [the review lifecycle](docs/review.md) for module boundaries, data handling and failure cases.
 
 ```bash
-# Terminal 1 — backend (port 8000)
-uvicorn api.main:app --reload --host 0.0.0.0 --port 8000
+# From the root with the Python environment activated
+python -m pytest -q -m "not llm"
+npm --prefix frontend run lint
+npm --prefix frontend run build
 
-# Terminal 2 — frontend (port 5173)
-cd frontend
-npm run dev
+# Stop the development servers first. This script starts its own pair.
+python -m pip install playwright
+python -m playwright install chromium
+bash scripts/smoke.sh
 ```
 
-Open [http://localhost:5173](http://localhost:5173).
+The [browser walkthrough](scripts/walkthrough.py) runs against the built application. With FFmpeg and libx264 installed, run `bash scripts/capture.sh` to regenerate the screenshots, captioned MP4 and inline GIF. The [CI workflow](.github/workflows/ci.yml) runs the non-LLM suite, frontend checks and browser smoke test.
 
----
-
-## Usage
-
-### Dashboard
-
-1. Enter your project path in **Target Project Directory** and click **Scan Project**
-2. DepGuard discovers all dependencies, checks for CVEs, and displays a health score
-3. The **Activity Log** streams every scan phase in real time
-4. Click **Open IDE Workspace** to review and apply updates
-
-### IDE Workspace
-
-1. Select a package in the **Right Panel → Dependencies** and click **Update**
-2. The **Progress** tab streams the pipeline live: AST scan → Scout analysis → Patch generation
-3. Green/red diff hunks appear in the middle editor panel
-4. Use **Accept** / **Reject** on individual hunks, entire files, or all pending changes
-5. Each decision updates the local code immediately and removes the resolved diff highlight
-6. When the last pending hunk or file is resolved, DepGuard exits preview mode
-7. An **Undo** button appears after accepted writes; clicking it rolls back via the git checkpoint
-
----
-
-## API Reference
-
-| Method | Endpoint | Description |
-|---|---|---|
-| `GET` | `/health` | Health check |
-| `GET` | `/providers` | LLM provider statuses |
-| `GET` | `/scan-stream` | Stream dependency scan results (SSE) |
-| `POST` | `/preview-stream` | Stream patch preview generation (SSE) |
-| `POST` | `/apply-selection` | Immediately apply or reject selected files/hunks and return the remaining preview |
-| `POST` | `/apply` | Write accepted patches; run checker + repair |
-| `DELETE` | `/preview/{session_id}` | Discard a pending preview session |
-| `POST` | `/rollback` | Roll back to a pre-apply git checkpoint |
-| `POST` | `/impact-graph` | Build or retrieve the code impact graph |
-| `GET` | `/files` | List all project files |
-| `POST` | `/file-content` | Read a specific file's content |
-| `GET` | `/browse` | Open native directory picker |
-
----
-
-## Project Structure
-
-```
-depguard-ai/
-├── agents/
-│   ├── scanner.py       # Dependency discovery
-│   ├── watchdog.py      # CVE & version analysis
-│   ├── scout.py         # Breaking change detection
-│   ├── patch.py         # LLM-powered patch generation
-│   ├── checker.py       # Build/test verification
-│   └── repair.py        # Error recovery
-├── tools/
-│   ├── llm_router.py    # Multi-provider LLM abstraction
-│   ├── ast_scanner.py   # Tree-sitter code analysis
-│   ├── impact_graph.py  # Call graph & impact radius
-│   └── lockfile_resolver.py
-├── api/
-│   └── main.py          # FastAPI application
-├── frontend/
-│   └── src/
-│       ├── App.tsx
-│       ├── components/
-│       │   ├── DashboardView.tsx
-│       │   ├── IdeWorkspaceView.tsx
-│       │   ├── DiffReviewPanel.tsx
-│       │   ├── PackagesTable.tsx
-│       │   ├── ProjectDependencyGraph.tsx
-│       │   └── HealthScore.tsx
-│       └── hooks/
-│           └── useDepGuard.ts   # All API calls
-├── tests/
-├── requirements.txt
-└── .env
-```
-
----
-
-## Configuration Reference
-
-| Variable | Default | Description |
-|---|---|---|
-| `ANTHROPIC_API_KEY` | — | Claude API key |
-| `GEMINI_API_KEY` | — | Google Gemini API key |
-| `OPENROUTER_API_KEY` | — | OpenRouter API key (for Qwen) |
-| `GITHUB_TOKEN` | — | GitHub PAT for changelog fetching |
-| `ENABLE_CLAUDE` | `true` | Enable Claude provider |
-| `ENABLE_GEMINI` | `false` | Enable Gemini provider |
-| `ENABLE_QWEN` | `false` | Enable Qwen via OpenRouter |
-| `LLM_PROVIDER_ORDER` | `claude,gemini,qwen` | Fallback order |
-| `LLM_CACHE_ENABLED` | `false` | Cache LLM responses to disk |
-| `SCOUT_LLM_MAX_TOKENS` | `8000` | Max tokens for Scout analysis |
-| `PATCH_TARGET_MAX_LINES` | `400` | Max lines per file sent to Patch LLM |
-| `DEPGUARD_AUTO_REPAIR` | `true` | Run Repair Agent after failed check |
-| `DEPGUARD_REPAIR_MAX_ATTEMPTS` | `1` | Max repair retry iterations |
-
----
-
-## Tech Stack
-
-**Backend**: Python 3.11 · FastAPI · uvicorn · httpx · tree-sitter · anthropic · google-genai · langgraph
-
-**Frontend**: React 18 · TypeScript · Vite · TailwindCSS 4 · shadcn/ui · @xyflow/react · lucide-react
-
----
-
-## License
-
-MIT
+[MIT license](LICENSE)

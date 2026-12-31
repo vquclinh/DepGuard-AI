@@ -75,7 +75,7 @@ class WatchdogAgent:
                 logger.debug(f"Error fetching latest version for {name}: {e}")
         return "unknown"
 
-    # ------------------------------- Get Vulneribilities --------------------------
+    # ------------------------------- Query OSV advisories --------------------------
     async def _fetch_cves_batch(self, client: httpx.AsyncClient, packages: List[Dict]) -> Dict[str, List[Dict]]:
         url = "https://api.osv.dev/v1/querybatch"
         queries = []
@@ -111,7 +111,7 @@ class WatchdogAgent:
 
                     for idx, res in enumerate(batch_results):
                         vulns = res.get("vulns", [])
-                        parsed_vulns = [{"id": v.get("id"), "summary": v.get("summary", "")} for v in vulns]
+                        parsed_vulns = [{"id": v.get("id"), "cve_id": v.get("id"), "summary": v.get("summary", "")} for v in vulns]
                         results_map[chunk_keys[idx]] = parsed_vulns
             except Exception as e:
                 logger.debug(f"Error fetching OSV batch: {e}")
@@ -123,7 +123,7 @@ class WatchdogAgent:
         if cves:
             return "CRITICAL"
         if current_version == "unknown" or latest_version == "unknown":
-            return "OK"
+            return "UNKNOWN"
         
         def parse_version(v: str) -> List[int]:
             # Simple semver parser ignoring pre-release tags for major/minor comparison
@@ -182,13 +182,11 @@ class WatchdogAgent:
                 "resolved_from": "none",
                 "cves": [],
                 "file_path": file_path,
-                "message": (
-                    f"No version pinned. Installing latest ({latest_version}). "
-                    "Scanning full changelog for breaking changes."
-                )
+                "advisories_checked": False,
+                "message": "No resolved version. Review this dependency manually."
             }
 
-        severity = self._classify_severity(current_version, latest_version, cves_list)
+        severity = self._classify_severity(current_version, latest_version, cves_list or [])
         
         return {
             "name": name,
@@ -198,7 +196,8 @@ class WatchdogAgent:
             "severity": severity,
             "pinned": pinned,
             "resolved_from": resolved_from,
-            "cves": cves_list,
+            "cves": cves_list or [],
+            "advisories_checked": cves_list is not None,
             "file_path": file_path
         }
 
@@ -256,7 +255,7 @@ class WatchdogAgent:
             
             for pkg in all_packages:
                 key = f"{pkg['ecosystem']}::{pkg['name']}::{pkg['version']}"
-                pkg_cves = cves_map.get(key, [])
+                pkg_cves = cves_map.get(key)
                 
                 tasks.append(
                     self._process_package(client, pkg, pkg_cves, progress_callback)

@@ -1,17 +1,4 @@
-export async function scanProject(folderPath: string) {
-  const response = await fetch('/api/scan', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ folder_path: folderPath })
-  });
-  if (!response.ok) {
-    const err = await response.json().catch(() => ({}));
-    throw new Error(err.detail || 'Failed to scan project');
-  }
-  return response.json();
-}
-
-export function scanProjectStream(folderPath: string, onMessage: (msg: any) => void, onError: (err: string) => void) {
+export function scanProjectStream(folderPath: string, onMessage: (msg: {phase:string; message?:string; packages:import("../lib/package").PackageData[];folder_path:string}) => void, onError: (err: string) => void) {
   const url = `/api/scan-stream?folder_path=${encodeURIComponent(folderPath)}`;
   const eventSource = new EventSource(url);
 
@@ -27,7 +14,7 @@ export function scanProjectStream(folderPath: string, onMessage: (msg: any) => v
       } else {
         onMessage(data);
       }
-    } catch (err) {
+    } catch {
       onError('Failed to parse stream event');
       eventSource.close();
     }
@@ -48,30 +35,6 @@ export interface ChangedFile {
   before: string;
   after: string;
   status: string;
-}
-
-export interface UpdatePackageResponse {
-  package: string;
-  status: string;
-  files_patched?: { file: string; lines_changed?: number[]; status: string; error?: string }[];
-  changed_files?: ChangedFile[];
-  checkpoint_id?: string;
-  llm_provider?: string;
-  fallback_used?: boolean;
-  latency_ms?: number;
-}
-
-export async function updatePackage(folderPath: string, packageInfo: object): Promise<UpdatePackageResponse> {
-  const response = await fetch('/api/update', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ folder_path: folderPath, package_info: packageInfo })
-  });
-  if (!response.ok) {
-    const err = await response.json().catch(() => ({}));
-    throw new Error(err.detail || 'Failed to update package');
-  }
-  return response.json();
 }
 
 export type DiffChangeType = "context" | "deletion" | "addition";
@@ -116,15 +79,15 @@ export interface PreviewResponse {
 
 export interface VerificationCommandResult {
   name: string;
-  command: string;
-  status: "passed" | "failed" | "skipped";
+  command: string[];
+  status: "passed" | "failed" | "skipped" | "timeout";
   stdout?: string;
   stderr?: string;
   exit_code?: number | null;
 }
 
 export interface VerificationReport {
-  status: "passed" | "failed" | "skipped";
+  status: "passed" | "failed" | "skipped" | "timeout";
   message: string;
   commands: VerificationCommandResult[];
 }
@@ -164,10 +127,11 @@ export interface ApplySelectionResponse {
 }
 
 export interface PreviewStreamEvent {
-  event: "phase" | "ast_done" | "scout_done" | "patch_file_start" | "patch_file_done" | "info" | "done" | "error" | "breaking_change" | "file_stats" | "verify_done" | "verify_fail" | "repair_attempt" | "repair_done" | "repair_fail";
+  event: "phase" | "ast_done" | "scout_done" | "patch_file_start" | "patch_file_done" | "info" | "done" | "error" | "breaking_change" | "file_stats" | "verify_skipped" | "verify_done" | "verify_fail" | "repair_attempt" | "repair_done" | "repair_fail";
   phase?: string;
   message: string;
   preview?: PreviewResponse;
+  previews?: PreviewResponse[];
   usage_count?: number;
   file_count?: number;
   breaking_changes_count?: number;

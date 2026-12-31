@@ -46,6 +46,7 @@ const nodeTypes = { depguardNode: DependencyNode };
 
 interface ProjectDependencyGraphProps {
   folderPath: string;
+  onExit: () => void;
 }
 
 function DependencyNode({ data, selected }: NodeProps<FlowNode>) {
@@ -85,8 +86,8 @@ function DependencyNode({ data, selected }: NodeProps<FlowNode>) {
   );
 }
 
-export function ProjectDependencyGraph({ folderPath }: ProjectDependencyGraphProps) {
-  const [isOpen, setIsOpen] = useState(false);
+export function ProjectDependencyGraph({ folderPath, onExit }: ProjectDependencyGraphProps) {
+  const [isOpen] = useState(true);
   const [graph, setGraph] = useState<ProjectGraphResponse | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -281,7 +282,7 @@ export function ProjectDependencyGraph({ folderPath }: ProjectDependencyGraphPro
               Fit
             </button>
             <button
-              onClick={() => setIsOpen(false)}
+              onClick={() => onExit()}
               title="Close graph"
               className="inline-flex h-9 items-center justify-center gap-2 rounded-lg border bg-background px-3 text-sm font-semibold transition hover:bg-muted"
             >
@@ -364,32 +365,7 @@ export function ProjectDependencyGraph({ folderPath }: ProjectDependencyGraphPro
     </div>
   ) : null;
 
-  return (
-    <>
-      <section className="rounded-xl border bg-card p-4">
-        <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-          <div className="flex items-center gap-3">
-            <div className="rounded-lg border bg-background p-2">
-              <Workflow className="h-5 w-5" />
-            </div>
-            <div>
-              <h3 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground">Project Graph</h3>
-              <p className="text-sm text-foreground">Open the interactive code dependency map in a focused view.</p>
-            </div>
-          </div>
-          <button
-            onClick={() => setIsOpen(true)}
-            className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground transition hover:bg-primary/90"
-          >
-            <Workflow className="h-4 w-4" />
-            Open Graph
-          </button>
-        </div>
-      </section>
-
-      {graphOverlay ? createPortal(graphOverlay, document.body) : null}
-    </>
-  );
+  return graphOverlay ? createPortal(graphOverlay, document.body) : null;
 }
 
 function NodeInfoTable({ node }: { node: ProjectGraphNode }) {
